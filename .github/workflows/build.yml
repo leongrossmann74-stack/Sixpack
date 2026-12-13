@@ -1,0 +1,1632 @@
+name: Build APK
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.7
+      - name: Projekt anlegen
+        run: |
+          mkdir -p app/src/main/java/com/example/rs7player
+          cat > settings.gradle.kts <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "RS7Player"
+          include(":app")
+          EOF
+          cat > build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF
+          cat > gradle.properties <<'EOF'
+          android.useAndroidX=true
+          org.gradle.jvmargs=-Xmx2g
+          kotlin.code.style=official
+          EOF
+          cat > app/build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.example.rs7player"
+              compileSdk = 34
+              defaultConfig {
+                  applicationId = "com.example.rs7player"
+                  minSdk = 26
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              buildFeatures { compose = true }
+              composeOptions { kotlinCompilerExtensionVersion = "1.5.14" }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+
+          dependencies {
+              implementation(platform("androidx.compose:compose-bom:2024.06.00"))
+              implementation("androidx.activity:activity-compose:1.9.0")
+              implementation("androidx.core:core-ktx:1.13.1")
+              implementation("androidx.compose.ui:ui")
+              implementation("androidx.compose.foundation:foundation")
+              implementation("androidx.compose.material3:material3")
+          }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.INTERNET" />
+
+              <queries>
+                  <package android:name="com.spotify.music" />
+              </queries>
+
+              <application
+                  android:label="RS 7 Player"
+                  android:theme="@android:style/Theme.Material.NoActionBar">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:windowSoftInputMode="adjustResize"
+                      android:configChanges="orientation|screenSize|keyboardHidden">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <service
+                      android:name=".MediaListener"
+                      android:exported="true"
+                      android:label="RS 7 Player"
+                      android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+                      <intent-filter>
+                          <action android:name="android.service.notification.NotificationListenerService" />
+                      </intent-filter>
+                  </service>
+              </application>
+          </manifest>
+          EOF
+          cat > app/src/main/java/com/example/rs7player/MediaListener.kt <<'EOF'
+          package com.example.rs7player
+
+          import android.service.notification.NotificationListenerService
+
+          // Leerer Dienst: Er wird nur gebraucht, damit Android der App erlaubt,
+          // laufende Mediensitzungen (z. B. Spotify) zu lesen und zu steuern.
+          class MediaListener : NotificationListenerService()
+          EOF
+          cat > app/src/main/java/com/example/rs7player/MainActivity.kt <<'EOF'
+          package com.example.rs7player
+
+          import android.content.ComponentName
+          import android.content.Context
+          import android.content.Intent
+          import android.graphics.Bitmap
+          import android.net.Uri
+          import android.content.SharedPreferences
+          import androidx.compose.foundation.gestures.detectDragGestures
+          import androidx.compose.foundation.text.BasicTextField
+          import androidx.compose.ui.geometry.Rect
+          import androidx.compose.ui.graphics.SolidColor
+          import androidx.compose.ui.graphics.graphicsLayer
+          import androidx.compose.ui.input.pointer.PointerEventPass
+          import androidx.compose.ui.layout.boundsInRoot
+          import androidx.compose.ui.layout.onGloballyPositioned
+          import androidx.compose.ui.text.font.FontFamily
+          import android.media.AudioManager
+          import android.media.MediaMetadata
+          import android.media.session.MediaController
+          import android.media.session.MediaSessionManager
+          import android.media.session.PlaybackState
+          import android.os.Build
+          import android.os.Bundle
+          import android.os.SystemClock
+          import android.provider.Settings
+          import android.view.WindowManager
+          import androidx.activity.ComponentActivity
+          import androidx.activity.compose.setContent
+          import androidx.core.view.WindowCompat
+          import androidx.core.view.WindowInsetsCompat
+          import androidx.core.view.WindowInsetsControllerCompat
+          import androidx.compose.animation.core.Animatable
+          import androidx.compose.animation.core.animateDpAsState
+          import androidx.compose.animation.core.tween
+          import androidx.compose.foundation.Canvas
+          import androidx.compose.foundation.Image
+          import androidx.compose.foundation.background
+          import androidx.compose.foundation.border
+          import androidx.compose.foundation.clickable
+          import androidx.compose.foundation.gestures.detectTapGestures
+          import androidx.compose.foundation.layout.*
+          import androidx.compose.foundation.rememberScrollState
+          import androidx.compose.foundation.shape.CircleShape
+          import androidx.compose.foundation.shape.GenericShape
+          import androidx.compose.foundation.shape.RoundedCornerShape
+          import androidx.compose.foundation.verticalScroll
+          import androidx.compose.material3.Slider
+          import androidx.compose.material3.SliderDefaults
+          import androidx.compose.material3.Text
+          import androidx.compose.runtime.*
+          import androidx.compose.ui.Alignment
+          import androidx.compose.ui.Modifier
+          import androidx.compose.ui.draw.alpha
+          import androidx.compose.ui.draw.clip
+          import androidx.compose.ui.draw.drawBehind
+          import androidx.compose.ui.draw.drawWithContent
+          import androidx.compose.ui.draw.drawWithCache
+          import androidx.compose.ui.geometry.CornerRadius
+          import androidx.compose.ui.geometry.Offset
+          import androidx.compose.ui.geometry.Size
+          import androidx.compose.ui.graphics.Brush
+          import androidx.compose.ui.graphics.Color
+          import androidx.compose.ui.graphics.Path
+          import androidx.compose.ui.graphics.PathEffect
+          import androidx.compose.ui.graphics.Shadow
+          import androidx.compose.ui.graphics.StrokeCap
+          import androidx.compose.ui.graphics.asImageBitmap
+          import androidx.compose.ui.graphics.drawscope.Stroke
+          import androidx.compose.ui.graphics.toArgb
+          import androidx.compose.ui.input.pointer.pointerInput
+          import androidx.compose.ui.layout.ContentScale
+          import androidx.compose.ui.platform.LocalContext
+          import androidx.compose.ui.platform.LocalDensity
+          import androidx.compose.ui.text.TextStyle
+          import androidx.compose.ui.text.font.FontStyle
+          import androidx.compose.ui.text.font.FontWeight
+          import androidx.compose.ui.text.style.TextAlign
+          import androidx.compose.ui.text.style.TextOverflow
+          import org.json.JSONArray
+          import org.json.JSONObject
+          import androidx.compose.ui.unit.Density
+          import androidx.compose.ui.unit.Dp
+          import androidx.compose.ui.unit.dp
+          import androidx.compose.ui.unit.sp
+          import kotlinx.coroutines.Dispatchers
+          import kotlinx.coroutines.delay
+          import kotlinx.coroutines.withContext
+          import java.net.HttpURLConnection
+          import java.net.URL
+          import java.net.URLEncoder
+          import java.text.SimpleDateFormat
+          import java.util.Date
+          import java.util.Locale
+          import kotlin.math.cos
+          import kotlin.math.sin
+          import kotlin.math.sqrt
+
+          val THEMES = listOf(
+              Color(0xFFD4001F), Color(0xFF2F7BFF), Color(0xFFFFD400),
+              Color(0xFF1FA855), Color(0xFFFF6A1A), Color(0xFFE6E6EA)
+          )
+          val MUTED = Color(0x99FFFFFF)
+
+          // Schräge Form wie bei den RS-Tasten der Webversion
+          val Para = GenericShape { s, _ ->
+              val k = s.height * 0.22f
+              moveTo(k, 0f)
+              lineTo(s.width, 0f)
+              lineTo(s.width - k, s.height)
+              lineTo(0f, s.height)
+              close()
+          }
+
+          data class Now(
+              val ok: Boolean = false, val title: String = "", val artist: String = "", val album: String = "",
+              val art: Bitmap? = null, val dur: Long = 0, val pos: Long = 0, val playing: Boolean = false
+          )
+
+          fun hasAccess(ctx: Context): Boolean {
+              val s = Settings.Secure.getString(ctx.contentResolver, "enabled_notification_listeners") ?: return false
+              return s.contains(ctx.packageName)
+          }
+
+          fun findController(ctx: Context): MediaController? = try {
+              val m = ctx.getSystemService(Context.MEDIA_SESSION_SERVICE) as MediaSessionManager
+              val l = m.getActiveSessions(ComponentName(ctx, MediaListener::class.java))
+              l.firstOrNull { it.packageName == "com.spotify.music" } ?: l.firstOrNull()
+          } catch (e: SecurityException) {
+              null
+          }
+
+          fun readNow(c: MediaController?): Now {
+              if (c == null) return Now()
+              val md = c.metadata
+              val ps = c.playbackState
+              val playing = ps?.state == PlaybackState.STATE_PLAYING
+              var pos = ps?.position ?: 0L
+              if (playing && ps != null) {
+                  pos += ((SystemClock.elapsedRealtime() - ps.lastPositionUpdateTime) * ps.playbackSpeed).toLong()
+              }
+              return Now(
+                  ok = true,
+                  title = md?.getString(MediaMetadata.METADATA_KEY_TITLE) ?: "",
+                  artist = md?.getString(MediaMetadata.METADATA_KEY_ARTIST) ?: "",
+                  album = md?.getString(MediaMetadata.METADATA_KEY_ALBUM) ?: "",
+                  art = md?.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART)
+                      ?: md?.getBitmap(MediaMetadata.METADATA_KEY_ART)
+                      ?: md?.getBitmap(MediaMetadata.METADATA_KEY_DISPLAY_ICON),
+                  dur = md?.getLong(MediaMetadata.METADATA_KEY_DURATION) ?: 0L,
+                  pos = pos,
+                  playing = playing
+              )
+          }
+
+          fun fmt(ms: Long): String {
+              val s = (ms / 1000).coerceAtLeast(0)
+              return "%d:%02d".format(s / 60, s % 60)
+          }
+
+          fun openSpotify(ctx: Context) {
+              ctx.packageManager.getLaunchIntentForPackage("com.spotify.music")?.let { ctx.startActivity(it) }
+          }
+
+          // Die Akzentfarbe verschiebt sich pro Titel leicht, wie in der Webversion
+          fun shiftHue(c: Color, seed: String): Color {
+              if (seed.isEmpty()) return c
+              val hsv = FloatArray(3)
+              android.graphics.Color.colorToHSV(c.toArgb(), hsv)
+              hsv[0] = (hsv[0] + (Math.abs(seed.hashCode()) % 17) - 8f + 360f) % 360f
+              return Color(android.graphics.Color.HSVToColor(hsv))
+          }
+
+          // Sucht eine von Spotify angebotene Zusatzaktion (z. B. Zufall, Wiederholen)
+          fun findAction(c: MediaController?, word: String): PlaybackState.CustomAction? =
+              c?.playbackState?.customActions?.firstOrNull {
+                  it.name.toString().contains(word, ignoreCase = true) || it.action.contains(word, ignoreCase = true)
+              }
+
+          fun enc(s: String): String = URLEncoder.encode(s, "UTF-8")
+
+          // Speichert einen Liedtext auf dem Handy (bis zu 500 Titel, die ältesten fliegen zuerst raus)
+          fun saveLyric(pr: SharedPreferences, key: String, text: String) {
+              val order = (pr.getString("_order", "") ?: "").split("\n").filter { it.isNotBlank() }.toMutableList()
+              order.remove(key)
+              order.add(key)
+              val e = pr.edit()
+              while (order.size > 500) {
+                  e.remove(order.removeAt(0))
+              }
+              e.putString(key, text).putString("_order", order.joinToString("\n")).apply()
+          }
+
+          // Holt den Liedtext von lrclib.net. Ergebnis: 2 = gefunden, 3 = nicht gefunden, 4 = keine Verbindung, 5 = instrumental
+          fun fetchLyrics(title: String, artist: String, album: String, durSec: Int): Pair<Int, String> {
+              fun call(u: String): String? {
+                  val c = URL(u).openConnection() as HttpURLConnection
+                  c.connectTimeout = 8000
+                  c.readTimeout = 8000
+                  c.setRequestProperty("User-Agent", "RS7Player/1.0 (Android)")
+                  return try {
+                      if (c.responseCode == 200) c.inputStream.bufferedReader().use { it.readText() } else null
+                  } finally {
+                      c.disconnect()
+                  }
+              }
+              fun plain(o: JSONObject): String = if (o.isNull("plainLyrics")) "" else o.optString("plainLyrics", "")
+              return try {
+                  var u = "https://lrclib.net/api/get?artist_name=" + enc(artist) + "&track_name=" + enc(title)
+                  if (album.isNotEmpty()) u += "&album_name=" + enc(album)
+                  if (durSec > 0) u += "&duration=" + durSec
+                  val body = call(u)
+                  if (body != null) {
+                      val o = JSONObject(body)
+                      val t = plain(o)
+                      if (t.isNotBlank()) return Pair(2, t)
+                      if (o.optBoolean("instrumental", false)) return Pair(5, "")
+                  }
+                  val sb = call("https://lrclib.net/api/search?q=" + enc(artist + " " + title))
+                  if (sb != null) {
+                      val arr = JSONArray(sb)
+                      for (i in 0 until arr.length()) {
+                          val t = plain(arr.getJSONObject(i))
+                          if (t.isNotBlank()) return Pair(2, t)
+                      }
+                  }
+                  Pair(3, "")
+              } catch (e: Exception) {
+                  Pair(4, "")
+              }
+          }
+
+          // Globale Design-Einstellung (Glas-Deckkraft), wird im Bearbeitungsmodus geändert
+          object Design {
+              var glass by mutableFloatStateOf(1f)
+          }
+
+          // Glas-Karte mit Rand und (optional) gestrichelter Ziernaht
+          @Composable
+          fun Modifier.glass(r: Int, stitch: Color? = null): Modifier {
+              val ga = Design.glass
+              return this
+                  .clip(RoundedCornerShape(r.dp))
+                  .background(
+                      Brush.linearGradient(
+                          listOf(
+                              Color.White.copy(alpha = (0.11f * ga).coerceIn(0f, 1f)),
+                              Color.White.copy(alpha = (0.03f * ga).coerceIn(0f, 1f))
+                          )
+                      )
+                  )
+                  .border(1.dp, Color(0x2BFFFFFF), RoundedCornerShape(r.dp))
+                  .drawBehind {
+                      if (stitch != null) {
+                          val inset = 6.dp.toPx()
+                          drawRoundRect(
+                              color = stitch.copy(alpha = 0.55f),
+                              topLeft = Offset(inset, inset),
+                              size = Size(size.width - 2 * inset, size.height - 2 * inset),
+                              cornerRadius = CornerRadius((r.dp.toPx() - inset).coerceAtLeast(0f)),
+                              style = Stroke(width = 1.dp.toPx(), pathEffect = PathEffect.dashPathEffect(floatArrayOf(10f, 8f)))
+                          )
+                      }
+                  }
+          }
+
+          class MainActivity : ComponentActivity() {
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                  WindowCompat.setDecorFitsSystemWindows(window, false)
+                  if (Build.VERSION.SDK_INT >= 28) {
+                      val lp = window.attributes
+                      lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                      window.attributes = lp
+                  }
+                  setContent { RS7() }
+              }
+          }
+
+          // Skaliert die ganze Oberfläche passend zur Bildschirmgröße (Handy bleibt 1:1, Tablet wird größer)
+          // ---------- Bearbeitungsmodus: Verschieben, Größe, Schrift, Text ----------
+
+          val SILVER = Brush.linearGradient(
+              listOf(Color(0xFFF4F4F7), Color(0xFF9C9CA6), Color(0xFFE9E9EE), Color(0xFF8A8A94))
+          )
+          val SILVER_RING = Brush.sweepGradient(
+              listOf(Color(0xFFF4F4F7), Color(0xFF8A8A94), Color(0xFFF4F4F7), Color(0xFF8A8A94), Color(0xFFF4F4F7))
+          )
+
+          val NAMES = mapOf(
+              "top" to "Obere Leiste", "cardbg" to "Player-Hintergrund", "cover" to "Cover",
+              "title" to "Titel", "seek" to "Zeitleiste", "ctrl" to "Tasten", "vol" to "Lautstärke",
+              "playlist" to "Playlist-Knopf", "list" to "Titelliste-Knopf", "lyrics" to "Liedtext-Knopf", "start" to "Startknopf", "clock" to "Uhr", "rs" to "RS-Knopf"
+          )
+          val DEF_TEXT = mapOf(
+              "top" to "RS 7", "cover" to "RS 7", "playlist" to "Playlist", "list" to "Titelliste", "lyrics" to "Liedtext",
+              "start" to "START ENGINE STOP", "rs" to "RS"
+          )
+          val FONT_IDS = setOf("top", "cover", "title", "seek", "vol", "playlist", "list", "lyrics", "start", "clock", "rs")
+
+          data class Ed(
+              val dx: Float = 0f, val dy: Float = 0f, val s: Float = 1f, val sx: Float = 1f, val sy: Float = 1f,
+              val text: String? = null, val font: Int = 0, val fs: Float = 1f,
+              val italic: Boolean? = null, val bold: Boolean? = null, val hidden: Boolean = false
+          )
+
+          class Fx(val font: Int = 0, val fs: Float = 1f, val italic: Boolean? = null, val bold: Boolean? = null)
+
+          val LocalFx = compositionLocalOf { Fx() }
+
+          fun fontFam(i: Int): FontFamily? = when (i) {
+              1 -> FontFamily.Serif
+              2 -> FontFamily.Monospace
+              3 -> FontFamily.Cursive
+              else -> null
+          }
+
+          class Editor(private val prefs: SharedPreferences) {
+              val map = mutableStateMapOf<String, Ed>()
+              var edit by mutableStateOf(false)
+              var sel by mutableStateOf<String?>(null)
+              val bounds = HashMap<String, Rect>()
+              var panelRect: Rect? = null
+
+              // Design-Einstellungen
+              var bg by mutableFloatStateOf(prefs.getFloat("g_bg", 0f))
+              var hexA by mutableFloatStateOf(prefs.getFloat("g_hex", 1f))
+              var glow by mutableFloatStateOf(prefs.getFloat("g_glow", 1f))
+              var full by mutableStateOf(prefs.getBoolean("g_full", true))
+              var autoLyr by mutableStateOf(prefs.getBoolean("g_autolyr", true))
+
+              fun baseColor(): Color {
+                  val v = (2 + bg * 70).toInt().coerceIn(0, 250)
+                  return Color(v, v, v + 1)
+              }
+
+              init {
+                  Design.glass = prefs.getFloat("g_glass", 1f)
+                  try {
+                      val j = JSONObject(prefs.getString("layout", "{}") ?: "{}")
+                      for (k in j.keys()) {
+                          val o = j.getJSONObject(k)
+                          map[k] = Ed(
+                              dx = o.optDouble("dx", 0.0).toFloat(),
+                              dy = o.optDouble("dy", 0.0).toFloat(),
+                              s = o.optDouble("s", 1.0).toFloat(),
+                              sx = o.optDouble("sx", 1.0).toFloat(),
+                              sy = o.optDouble("sy", 1.0).toFloat(),
+                              text = if (o.has("t")) o.getString("t") else null,
+                              font = o.optInt("f", 0),
+                              fs = o.optDouble("fs", 1.0).toFloat(),
+                              italic = if (o.has("i")) o.getBoolean("i") else null,
+                              bold = if (o.has("b")) o.getBoolean("b") else null,
+                              hidden = o.optBoolean("h", false)
+                          )
+                      }
+                  } catch (e: Exception) {
+                      map.clear()
+                  }
+              }
+
+              fun get(id: String): Ed = map[id] ?: Ed()
+              fun update(id: String, f: (Ed) -> Ed) { map[id] = f(get(id)) }
+              fun reset(id: String) { map.remove(id) }
+              fun resetAll() {
+                  map.clear()
+                  bg = 0f
+                  hexA = 1f
+                  glow = 1f
+                  Design.glass = 1f
+              }
+
+              fun hit(o: Offset): String? {
+                  if (panelRect?.contains(o) == true) return null
+                  return bounds.entries.filter { it.value.contains(o) }
+                      .minByOrNull { it.value.width * it.value.height }?.key
+              }
+
+              fun save() {
+                  val j = JSONObject()
+                  for ((k, e) in map) {
+                      val o = JSONObject()
+                      o.put("dx", e.dx.toDouble())
+                      o.put("dy", e.dy.toDouble())
+                      o.put("s", e.s.toDouble())
+                      o.put("sx", e.sx.toDouble())
+                      o.put("sy", e.sy.toDouble())
+                      val t = e.text
+                      if (t != null) o.put("t", t)
+                      o.put("f", e.font)
+                      o.put("fs", e.fs.toDouble())
+                      val i = e.italic
+                      if (i != null) o.put("i", i)
+                      val b = e.bold
+                      if (b != null) o.put("b", b)
+                      o.put("h", e.hidden)
+                      j.put(k, o)
+                  }
+                  prefs.edit().putString("layout", j.toString())
+                      .putFloat("g_bg", bg).putFloat("g_hex", hexA).putFloat("g_glow", glow)
+                      .putFloat("g_glass", Design.glass).putBoolean("g_full", full)
+                      .putBoolean("g_autolyr", autoLyr).apply()
+              }
+          }
+
+          // Umhüllt ein Element: Verschiebung, Größe, Ausblenden und Schrift kommen aus dem Editor
+          @Composable
+          fun E(ed: Editor, id: String, accent: Color, modifier: Modifier = Modifier, content: @Composable () -> Unit) {
+              val e = ed.get(id)
+              val gone = e.hidden && !ed.edit
+              Box(
+                  modifier
+                      .graphicsLayer {
+                          translationX = e.dx
+                          translationY = e.dy
+                          scaleX = e.s * e.sx
+                          scaleY = e.s * e.sy
+                          alpha = if (e.hidden) (if (ed.edit) 0.3f else 0f) else 1f
+                      }
+                      .onGloballyPositioned { c -> ed.bounds[id] = c.boundsInRoot() }
+                      .then(
+                          if (gone) Modifier.pointerInput(Unit) {
+                              awaitPointerEventScope {
+                                  while (true) {
+                                      val ev = awaitPointerEvent(PointerEventPass.Initial)
+                                      ev.changes.forEach { it.consume() }
+                                  }
+                              }
+                          } else Modifier
+                      )
+                      .then(
+                          if (ed.edit) Modifier.border(
+                              1.dp, if (ed.sel == id) accent else Color(0x66FFFFFF), RoundedCornerShape(6.dp)
+                          ) else Modifier
+                      )
+              ) {
+                  CompositionLocalProvider(LocalFx provides Fx(e.font, e.fs, e.italic, e.bold)) { content() }
+              }
+          }
+
+          @Composable
+          fun FText(
+              text: String, modifier: Modifier = Modifier, color: Color = Color.White, size: Float = 14f,
+              weight: FontWeight = FontWeight.Normal, italic: Boolean = false,
+              maxLines: Int = Int.MAX_VALUE, overflow: TextOverflow = TextOverflow.Clip
+          ) {
+              val fx = LocalFx.current
+              val bold = fx.bold
+              val ital = fx.italic
+              Text(
+                  text,
+                  modifier = modifier,
+                  color = color,
+                  fontSize = (size * fx.fs).sp,
+                  fontWeight = if (bold == null) weight else if (bold) FontWeight.Bold else FontWeight.Normal,
+                  fontStyle = if (ital ?: italic) FontStyle.Italic else FontStyle.Normal,
+                  fontFamily = fontFam(fx.font),
+                  maxLines = maxLines,
+                  overflow = overflow
+              )
+          }
+
+          @Composable
+          fun EditOverlay(ed: Editor) {
+              Box(
+                  Modifier.fillMaxSize()
+                      .pointerInput(Unit) {
+                          detectTapGestures { o ->
+                              if (ed.panelRect?.contains(o) != true) ed.sel = ed.hit(o)
+                          }
+                      }
+                      .pointerInput(Unit) {
+                          var dragId: String? = null
+                          detectDragGestures(
+                              onDragStart = { o ->
+                                  dragId = ed.hit(o)
+                                  dragId?.let { ed.sel = it }
+                              },
+                              onDragEnd = { dragId = null },
+                              onDragCancel = { dragId = null }
+                          ) { change, drag ->
+                              change.consume()
+                              dragId?.let { id -> ed.update(id) { it.copy(dx = it.dx + drag.x, dy = it.dy + drag.y) } }
+                          }
+                      }
+              )
+          }
+
+          @Composable
+          fun Chip(text: String, selected: Boolean, accent: Color, onColor: Color, click: () -> Unit) {
+              Box(
+                  Modifier.clip(RoundedCornerShape(10.dp))
+                      .background(if (selected) accent else Color(0x2EFFFFFF))
+                      .clickable(onClick = click)
+                      .padding(horizontal = 12.dp, vertical = 8.dp),
+                  contentAlignment = Alignment.Center
+              ) {
+                  Text(text, color = if (selected) onColor else Color.White, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+              }
+          }
+
+          @Composable
+          fun SliderRow(label: String, v: Float, range: ClosedFloatingPointRange<Float>, accent: Color, onChange: (Float) -> Unit) {
+              Row(Modifier.fillMaxWidth().height(34.dp), verticalAlignment = Alignment.CenterVertically) {
+                  Text(label, color = MUTED, fontSize = 12.sp, modifier = Modifier.width(84.dp))
+                  Slider(
+                      value = v,
+                      onValueChange = onChange,
+                      valueRange = range,
+                      modifier = Modifier.weight(1f),
+                      colors = SliderDefaults.colors(
+                          thumbColor = accent, activeTrackColor = accent, inactiveTrackColor = Color(0x33FFFFFF)
+                      )
+                  )
+                  Text("%.1f".format(v), color = Color.White, fontSize = 12.sp, modifier = Modifier.width(34.dp), textAlign = TextAlign.End)
+              }
+          }
+
+          @Composable
+          fun TextRow(value: String, onChange: (String) -> Unit) {
+              Row(
+                  Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(Color(0x22FFFFFF)).padding(12.dp)
+              ) {
+                  BasicTextField(
+                      value = value,
+                      onValueChange = onChange,
+                      textStyle = TextStyle(color = Color.White, fontSize = 15.sp),
+                      cursorBrush = SolidColor(Color.White),
+                      singleLine = true,
+                      modifier = Modifier.fillMaxWidth()
+                  )
+              }
+          }
+
+          fun cycle(b: Boolean?): Boolean? = when (b) {
+              null -> true
+              true -> false
+              else -> null
+          }
+
+          fun label(b: Boolean?): String = when (b) {
+              null -> "Standard"
+              true -> "An"
+              else -> "Aus"
+          }
+
+          @Composable
+          fun EditPanel(ed: Editor, accent: Color, on: Color, modifier: Modifier, maxH: Dp) {
+              val id = ed.sel
+              val e = if (id != null) ed.get(id) else Ed()
+              Column(
+                  modifier.imePadding().widthIn(max = 720.dp).fillMaxWidth().padding(10.dp)
+                      .onGloballyPositioned { ed.panelRect = it.boundsInRoot() }
+                      .glass(20)
+                      .background(Color(0xEE0C0C0E))
+                      .heightIn(max = maxH)
+                      .verticalScroll(rememberScrollState())
+                      .padding(12.dp),
+                  verticalArrangement = Arrangement.spacedBy(8.dp)
+              ) {
+                  Row(verticalAlignment = Alignment.CenterVertically) {
+                      Text(
+                          if (id != null) (NAMES[id] ?: id) else "Element antippen und ziehen, oder Design einstellen",
+                          color = Color.White, fontWeight = FontWeight.Bold, fontSize = 15.sp,
+                          modifier = Modifier.weight(1f)
+                      )
+                      Chip("Fertig", true, accent, on) {
+                          ed.edit = false
+                          ed.sel = null
+                          ed.save()
+                      }
+                  }
+                  if (id == null) {
+                      SliderRow("Hintergrund", ed.bg, 0f..1f, accent) { v -> ed.bg = v }
+                      SliderRow("Waben", ed.hexA, 0f..3f, accent) { v -> ed.hexA = v }
+                      SliderRow("Leuchten", ed.glow, 0f..3f, accent) { v -> ed.glow = v }
+                      SliderRow("Glas", Design.glass, 0f..4f, accent) { v -> Design.glass = v }
+                      Chip(if (ed.full) "Vollbild: an" else "Vollbild: aus", ed.full, accent, on) { ed.full = !ed.full }
+                      Chip(if (ed.autoLyr) "Liedtexte merken: an" else "Liedtexte merken: aus", ed.autoLyr, accent, on) { ed.autoLyr = !ed.autoLyr }
+                  }
+                  if (id != null) {
+                      SliderRow("Größe", e.s, 0.3f..3f, accent) { v -> ed.update(id) { it.copy(s = v) } }
+                      SliderRow("Breite", e.sx, 0.3f..3f, accent) { v -> ed.update(id) { it.copy(sx = v) } }
+                      SliderRow("Höhe", e.sy, 0.3f..3f, accent) { v -> ed.update(id) { it.copy(sy = v) } }
+                      if (id in FONT_IDS) {
+                          SliderRow("Schrift", e.fs, 0.5f..3f, accent) { v -> ed.update(id) { it.copy(fs = v) } }
+                          Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                              val names = listOf("Standard", "Serif", "Mono", "Schreib")
+                              for ((i, n) in names.withIndex()) {
+                                  Chip(n, e.font == i, accent, on) { ed.update(id) { it.copy(font = i) } }
+                              }
+                          }
+                          Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                              Chip("Kursiv: " + label(e.italic), e.italic == true, accent, on) {
+                                  ed.update(id) { it.copy(italic = cycle(it.italic)) }
+                              }
+                              Chip("Fett: " + label(e.bold), e.bold == true, accent, on) {
+                                  ed.update(id) { it.copy(bold = cycle(it.bold)) }
+                              }
+                          }
+                      }
+                      DEF_TEXT[id]?.let { d ->
+                          TextRow(e.text ?: d) { t -> ed.update(id) { it.copy(text = t) } }
+                      }
+                      Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                          Chip(if (e.hidden) "Einblenden" else "Ausblenden", e.hidden, accent, on) {
+                              ed.update(id) { it.copy(hidden = !it.hidden) }
+                          }
+                          Chip("Zurücksetzen", false, accent, on) { ed.reset(id) }
+                      }
+                  }
+                  Chip("Alles zurücksetzen", false, accent, on) {
+                      ed.resetAll()
+                      ed.sel = null
+                  }
+              }
+          }
+
+          // ---------- Hauptbildschirm ----------
+
+          // Skaliert die ganze Oberfläche passend zur Bildschirmgröße (Handy bleibt 1:1, Tablet wird größer)
+          @Composable
+          fun RS7() {
+              BoxWithConstraints(Modifier.fillMaxSize()) {
+                  val base = LocalDensity.current
+                  val landscape = maxWidth > maxHeight
+                  val k = if (landscape) {
+                      minOf(maxWidth.value / 760f, maxHeight.value / 430f).coerceIn(0.6f, 2.2f)
+                  } else {
+                      (maxWidth.value / 400f).coerceIn(1f, 2f)
+                  }
+                  CompositionLocalProvider(LocalDensity provides Density(base.density * k, base.fontScale)) {
+                      Screen()
+                  }
+              }
+          }
+
+          @Composable
+          fun Screen() {
+              val ctx = LocalContext.current
+              val prefs = remember { ctx.getSharedPreferences("rs7", Context.MODE_PRIVATE) }
+              val ed = remember { Editor(prefs) }
+              val am = remember { ctx.getSystemService(Context.AUDIO_SERVICE) as AudioManager }
+              var ti by remember { mutableIntStateOf(prefs.getInt("theme", 0)) }
+              var rs by remember { mutableIntStateOf(0) }
+              var showList by remember { mutableStateOf(false) }
+              var lyricsOpen by remember { mutableStateOf(false) }
+              var lyrState by remember { mutableIntStateOf(0) }
+              var lyrText by remember { mutableStateOf("") }
+              var lyrSize by remember { mutableFloatStateOf(prefs.getFloat("lyr_size", 17f)) }
+              val lyrPrefs = remember { ctx.getSharedPreferences("lyrics", Context.MODE_PRIVATE) }
+              var queue by remember { mutableStateOf(listOf<Triple<Long, String, String>>()) }
+              var ctrl by remember { mutableStateOf<MediaController?>(null) }
+              var now by remember { mutableStateOf(Now()) }
+              var access by remember { mutableStateOf(false) }
+              var time by remember { mutableStateOf("") }
+              var date by remember { mutableStateOf("") }
+              var vol by remember { mutableFloatStateOf(0.5f) }
+              val history = remember {
+                  mutableStateListOf<String>().also { l ->
+                      (prefs.getString("hist", "") ?: "").split("\n").filter { it.isNotBlank() }.forEach { l.add(it) }
+                  }
+              }
+
+              LaunchedEffect(Unit) {
+                  while (true) {
+                      access = hasAccess(ctx)
+                      if (access) {
+                          ctrl = findController(ctx)
+                          now = readNow(ctrl)
+                          queue = ctrl?.queue?.map {
+                              Triple(it.queueId, it.description.title?.toString() ?: "", it.description.subtitle?.toString() ?: "")
+                          } ?: emptyList()
+                      }
+                      val mx = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+                      if (mx > 0) vol = am.getStreamVolume(AudioManager.STREAM_MUSIC).toFloat() / mx
+                      val d = Date()
+                      time = SimpleDateFormat("HH:mm:ss", Locale.GERMANY).format(d)
+                      date = SimpleDateFormat("EEE, d. MMM", Locale.GERMANY).format(d)
+                      delay(500)
+                  }
+              }
+              LaunchedEffect(ed.edit) { if (!ed.edit) ed.save() }
+              LaunchedEffect(now.title, now.artist) {
+                  if (now.title.isNotEmpty()) {
+                      val line = if (now.artist.isNotEmpty()) now.title + " — " + now.artist else now.title
+                      if (history.isEmpty() || history[0] != line) {
+                          history.add(0, line)
+                          while (history.size > 30) history.removeAt(history.size - 1)
+                          prefs.edit().putString("hist", history.joinToString("\n")).apply()
+                      }
+                  }
+              }
+              // RS2 = Race-Modus: Display auf volle Helligkeit
+              LaunchedEffect(rs) {
+                  val w = (ctx as? ComponentActivity)?.window
+                  if (w != null) {
+                      val lp = w.attributes
+                      lp.screenBrightness = if (rs == 2) 1f else WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+                      w.attributes = lp
+                  }
+              }
+              // Liedtext laden: aus dem Speicher (offline) oder aus dem Internet; läuft auch ohne offenes Fenster, damit er später offline da ist
+              LaunchedEffect(lyricsOpen, now.title, now.artist, ed.autoLyr) {
+                  if (now.title.isNotEmpty() && (lyricsOpen || ed.autoLyr)) {
+                      val key = now.title + "|" + now.artist
+                      val cached = lyrPrefs.getString(key, null)
+                      if (cached != null) {
+                          if (lyricsOpen) {
+                              lyrText = cached
+                              lyrState = 2
+                          }
+                      } else {
+                          if (lyricsOpen) lyrState = 1
+                          val r = withContext(Dispatchers.IO) {
+                              fetchLyrics(now.title, now.artist, now.album, (now.dur / 1000).toInt())
+                          }
+                          if (r.first == 2) saveLyric(lyrPrefs, key, r.second)
+                          if (lyricsOpen) {
+                              lyrState = r.first
+                              lyrText = r.second
+                          }
+                      }
+                  } else if (lyricsOpen) {
+                      lyrState = 0
+                  }
+              }
+              LaunchedEffect(ed.full) {
+                  val w = (ctx as? ComponentActivity)?.window
+                  if (w != null) {
+                      val c = WindowInsetsControllerCompat(w, w.decorView)
+                      if (ed.full) {
+                          c.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                          c.hide(WindowInsetsCompat.Type.systemBars())
+                      } else {
+                          c.show(WindowInsetsCompat.Type.systemBars())
+                      }
+                  }
+              }
+
+              // Die gewählte Farbe gilt auch im RS-Modus (dezenter Schein), pro Titel leicht verschoben
+              val accent = shiftHue(THEMES[ti], now.title)
+              val on = if (ti == 2 || ti == 5) Color(0xFF111111) else Color.White
+              val tc = ctrl?.transportControls
+              val shuffleAct = findAction(ctrl, "shuffle")
+              val repeatAct = findAction(ctrl, "repeat")
+              val p = if (now.dur > 0) (now.pos.toFloat() / now.dur).coerceIn(0f, 1f) else 0f
+              val baseBg = ed.baseColor()
+              val insets = if (ed.full) Modifier.displayCutoutPadding() else Modifier.systemBarsPadding()
+
+              BoxWithConstraints(Modifier.fillMaxSize()) {
+                  val split = lyricsOpen && !ed.edit
+                  val side = split && maxWidth > maxHeight
+                  val topSplit = split && !side
+                  val leftTarget = if (side) maxWidth * 0.46f else 0.dp
+                  val topTarget = if (topSplit) maxHeight * 0.42f else 0.dp
+                  val leftA by animateDpAsState(targetValue = leftTarget, animationSpec = tween(250), label = "left")
+                  val topA by animateDpAsState(targetValue = topTarget, animationSpec = tween(250), label = "top")
+                  val wide = (maxWidth - leftTarget) > 560.dp
+                  Backdrop(accent, when (rs) { 0 -> 1f; 1 -> 1.35f; else -> 2.2f }, baseBg, ed.hexA, ed.glow)
+
+                  Column(
+                      Modifier.align(Alignment.TopCenter).padding(start = leftA, top = topA).then(insets).widthIn(max = 1100.dp).fillMaxSize()
+                          .verticalScroll(rememberScrollState(), enabled = !ed.edit)
+                          .padding(start = 14.dp, end = 14.dp, top = 12.dp, bottom = if (wide) 112.dp else 160.dp),
+                      verticalArrangement = Arrangement.spacedBy(10.dp)
+                  ) {
+                      E(ed, "top", accent, Modifier.fillMaxWidth()) {
+                          TopBar(accent, on, ed.get("top").text ?: "RS 7", if (now.ok) "Spotify wird gesteuert" else "Warte auf Spotify")
+                      }
+
+                      if (!access) {
+                          Column(Modifier.fillMaxWidth().glass(20, accent).padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                              Text("Zugriff nötig", color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+                              Text(
+                                  "Erlaube „RS 7 Player“ in den Android-Einstellungen den Benachrichtigungszugriff. " +
+                                      "Nur so kann die App Spotify anzeigen und steuern.",
+                                  color = MUTED, fontSize = 14.sp
+                              )
+                              Box(
+                                  Modifier.clip(Para).background(accent)
+                                      .clickable { ctx.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)) }
+                                      .padding(horizontal = 22.dp, vertical = 12.dp)
+                              ) { Text("Einstellungen öffnen", color = on, fontWeight = FontWeight.Bold) }
+                          }
+                      } else if (!now.ok) {
+                          Text(
+                              "Starte Spotify und spiele einen Titel ab (offline geht mit heruntergeladenen Songs).",
+                              color = MUTED, fontSize = 14.sp, modifier = Modifier.padding(horizontal = 4.dp)
+                          )
+                      }
+
+                      PlayerCard(
+                          ed, now, accent, on, p, wide, rs, tc, vol,
+                          onVol = { v ->
+                              vol = v
+                              val mx = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+                              am.setStreamVolume(AudioManager.STREAM_MUSIC, (v * mx).toInt(), 0)
+                          },
+                          shuffleOn = shuffleAct != null,
+                          repeatOn = repeatAct != null,
+                          onShuffle = { shuffleAct?.let { tc?.sendCustomAction(it.action, null) } },
+                          onRepeat = { repeatAct?.let { tc?.sendCustomAction(it.action, null) } }
+                      )
+                  }
+
+                  Dock(
+                      Modifier.align(Alignment.BottomEnd).width(maxWidth - leftA), ed, wide, accent, time, date, rs, baseBg, insets,
+                      onStart = {
+                          ti = (ti + 1) % THEMES.size
+                          prefs.edit().putInt("theme", ti).apply()
+                      },
+                      onRs = { rs = (rs + 1) % 3 },
+                      onPlaylist = { openSpotify(ctx) },
+                      onList = { showList = true },
+                      onLyrics = { lyricsOpen = !lyricsOpen }
+                  )
+
+                  LedStrip(accent, Modifier.align(Alignment.TopCenter), if (rs == 2) 5.dp else 3.dp)
+                  if (rs == 2) LedStrip(accent, Modifier.align(Alignment.BottomCenter), 5.dp)
+
+                  if (showList && !ed.edit) {
+                      TrackSheet(
+                          accent, on, now, history.toList(), queue, maxHeight * 0.8f,
+                          onPick = { id ->
+                              tc?.skipToQueueItem(id)
+                              showList = false
+                          },
+                          onClose = { showList = false }
+                      )
+                  }
+
+                  val onSize: (Float) -> Unit = { v ->
+                      lyrSize = v
+                      prefs.edit().putFloat("lyr_size", v).apply()
+                  }
+                  val onBrowser: () -> Unit = {
+                      val q = enc(now.artist + " " + now.title + " Songtext")
+                      ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://www.google.com/search?q=" + q)))
+                  }
+                  if (leftA > 1.dp) {
+                      LyricsPane(
+                          accent, on, now, lyrState, lyrText, lyrSize, onSize, onBrowser, { lyricsOpen = false },
+                          Modifier.align(Alignment.TopStart).width(leftA).fillMaxHeight().then(insets).padding(10.dp)
+                      )
+                  }
+                  if (topA > 1.dp) {
+                      LyricsPane(
+                          accent, on, now, lyrState, lyrText, lyrSize, onSize, onBrowser, { lyricsOpen = false },
+                          Modifier.align(Alignment.TopStart).fillMaxWidth().height(topA).then(insets).padding(10.dp)
+                      )
+                  }
+
+                  if (ed.edit) {
+                      EditOverlay(ed)
+                      val cy = ed.sel?.let { ed.bounds[it]?.center?.y } ?: 0f
+                      val hPx = with(LocalDensity.current) { maxHeight.toPx() }
+                      EditPanel(
+                          ed, accent, on,
+                          Modifier.align(if (cy > hPx / 2f) Alignment.TopCenter else Alignment.BottomCenter),
+                          maxHeight * 0.62f
+                      )
+                  } else {
+                      Box(
+                          Modifier.align(Alignment.CenterEnd).padding(end = 6.dp).size(40.dp)
+                              .clip(CircleShape).background(Color(0x66000000))
+                              .border(1.dp, Color(0x55FFFFFF), CircleShape)
+                              .clickable {
+                                  ed.edit = true
+                                  ed.sel = null
+                              },
+                          contentAlignment = Alignment.Center
+                      ) {
+                          Canvas(Modifier.size(20.dp)) {
+                              drawLine(
+                                  Color.White, Offset(size.width * .2f, size.height * .8f), Offset(size.width * .8f, size.height * .2f),
+                                  strokeWidth = 3.dp.toPx(), cap = StrokeCap.Round
+                              )
+                              drawCircle(Color.White, radius = 2.dp.toPx(), center = Offset(size.width * .2f, size.height * .85f))
+                          }
+                      }
+                  }
+              }
+          }
+
+          @Composable
+          fun TopBar(accent: Color, on: Color, badge: String, status: String) {
+              Row(
+                  Modifier.fillMaxWidth().glass(18, accent).padding(horizontal = 16.dp, vertical = 8.dp),
+                  verticalAlignment = Alignment.CenterVertically
+              ) {
+                  Box(Modifier.clip(Para).background(accent).padding(horizontal = 16.dp, vertical = 3.dp)) {
+                      FText(badge, color = on, size = 13f, weight = FontWeight.Bold, italic = true)
+                  }
+                  Spacer(Modifier.weight(1f))
+                  FText(status, color = MUTED, size = 13f)
+              }
+          }
+
+          @Composable
+          fun CardBg(accent: Color, rs: Int) {
+              val halo = if (rs > 0) Modifier.drawBehind {
+                  val n = if (rs == 2) 5 else 3
+                  val al = if (rs == 2) 0.09f else 0.05f
+                  for (i in 1..n) {
+                      val g = i * 5.dp.toPx()
+                      drawRoundRect(
+                          accent.copy(alpha = al),
+                          topLeft = Offset(-g, -g),
+                          size = Size(size.width + 2 * g, size.height + 2 * g),
+                          cornerRadius = CornerRadius(24.dp.toPx() + g)
+                      )
+                  }
+              } else Modifier
+              val edge = when (rs) {
+                  2 -> Modifier.border(2.dp, accent, RoundedCornerShape(24.dp))
+                  1 -> Modifier.border(1.dp, accent.copy(alpha = 0.7f), RoundedCornerShape(24.dp))
+                  else -> Modifier
+              }
+              Box(Modifier.fillMaxSize().then(halo).glass(24, accent).then(edge))
+          }
+
+          @Composable
+          fun PlayerCard(
+              ed: Editor, now: Now, accent: Color, on: Color, p: Float, wide: Boolean, rs: Int,
+              tc: MediaController.TransportControls?, vol: Float, onVol: (Float) -> Unit,
+              shuffleOn: Boolean, repeatOn: Boolean, onShuffle: () -> Unit, onRepeat: () -> Unit
+          ) {
+              val coverText = ed.get("cover").text ?: "RS 7"
+              Box(Modifier.fillMaxWidth()) {
+                  E(ed, "cardbg", accent, Modifier.matchParentSize()) { CardBg(accent, rs) }
+                  Column(
+                      Modifier.fillMaxWidth().padding(12.dp),
+                      verticalArrangement = Arrangement.spacedBy(6.dp)
+                  ) {
+                      if (wide) {
+                          Row(verticalAlignment = Alignment.CenterVertically) {
+                              E(ed, "cover", accent) { Cover(now, accent, p, 130.dp, coverText) }
+                              Spacer(Modifier.width(18.dp))
+                              Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                  E(ed, "title", accent, Modifier.fillMaxWidth()) { TitleBlock(now) }
+                                  E(ed, "seek", accent, Modifier.fillMaxWidth()) { SegRow(now, p, accent, tc) }
+                                  E(ed, "ctrl", accent, Modifier.fillMaxWidth()) {
+                                      Controls(now, accent, on, tc, shuffleOn, repeatOn, onShuffle, onRepeat, true)
+                                  }
+                                  E(ed, "vol", accent, Modifier.fillMaxWidth()) { VolumeRow(vol, accent, onVol) }
+                              }
+                          }
+                      } else {
+                          Row(verticalAlignment = Alignment.CenterVertically) {
+                              E(ed, "cover", accent) { Cover(now, accent, p, 96.dp, coverText) }
+                              Spacer(Modifier.width(12.dp))
+                              E(ed, "title", accent, Modifier.weight(1f)) { TitleBlock(now) }
+                          }
+                          E(ed, "seek", accent, Modifier.fillMaxWidth()) { SegRow(now, p, accent, tc) }
+                          E(ed, "ctrl", accent, Modifier.fillMaxWidth()) {
+                              Controls(now, accent, on, tc, shuffleOn, repeatOn, onShuffle, onRepeat, false)
+                          }
+                          E(ed, "vol", accent, Modifier.fillMaxWidth()) { VolumeRow(vol, accent, onVol) }
+                      }
+                  }
+              }
+          }
+
+          @Composable
+          fun TitleBlock(now: Now) {
+              Column {
+                  FText(
+                      if (now.title.isNotEmpty()) now.title else "Kein Titel",
+                      color = Color.White, size = 22f, weight = FontWeight.Bold, italic = true,
+                      maxLines = 1, overflow = TextOverflow.Ellipsis
+                  )
+                  FText(now.artist, color = MUTED, size = 14f, maxLines = 1, overflow = TextOverflow.Ellipsis)
+              }
+          }
+
+          @Composable
+          fun SegRow(now: Now, p: Float, accent: Color, tc: MediaController.TransportControls?) {
+              Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                  FText(fmt(now.pos), color = MUTED, size = 12f)
+                  Seg(p, accent, Modifier.weight(1f).padding(horizontal = 10.dp)) { f ->
+                      if (now.dur > 0) tc?.seekTo((f * now.dur).toLong())
+                  }
+                  FText(fmt(now.dur), color = MUTED, size = 12f)
+              }
+          }
+
+          @Composable
+          fun Controls(
+              now: Now, accent: Color, on: Color, tc: MediaController.TransportControls?,
+              shuffleOn: Boolean, repeatOn: Boolean, onShuffle: () -> Unit, onRepeat: () -> Unit,
+              compact: Boolean
+          ) {
+              val g = Color(0x24FFFFFF)
+              val sw = if (compact) 48 else 56
+              val sh = if (compact) 38 else 46
+              val aw = if (compact) 58 else 66
+              val ah = if (compact) 44 else 52
+              val pw = if (compact) 82 else 92
+              val ph = if (compact) 54 else 64
+              Row(
+                  Modifier.fillMaxWidth(),
+                  horizontalArrangement = Arrangement.SpaceEvenly,
+                  verticalAlignment = Alignment.CenterVertically
+              ) {
+                  Key(sw, sh, g, 4, Color.White, if (shuffleOn) 1f else 0.35f) { onShuffle() }
+                  Key(aw, ah, g, 2, Color.White) { tc?.skipToPrevious() }
+                  Key(pw, ph, accent, if (now.playing) 1 else 0, on) { if (now.playing) tc?.pause() else tc?.play() }
+                  Key(aw, ah, g, 3, Color.White) { tc?.skipToNext() }
+                  Key(sw, sh, g, 5, Color.White, if (repeatOn) 1f else 0.35f) { onRepeat() }
+              }
+          }
+
+          @Composable
+          fun VolumeRow(vol: Float, accent: Color, onVol: (Float) -> Unit) {
+              Row(Modifier.fillMaxWidth().height(32.dp), verticalAlignment = Alignment.CenterVertically) {
+                  FText("Lautstärke", color = MUTED, size = 12f)
+                  Slider(
+                      value = vol,
+                      onValueChange = onVol,
+                      modifier = Modifier.weight(1f).padding(start = 10.dp),
+                      colors = SliderDefaults.colors(
+                          thumbColor = accent, activeTrackColor = accent, inactiveTrackColor = Color(0x33FFFFFF)
+                      )
+                  )
+              }
+          }
+
+          @Composable
+          fun PlaylistButton(accent: Color, modifier: Modifier, label: String, icon: Int, onClick: () -> Unit) {
+              Row(
+                  modifier.height(52.dp).glass(15, accent).clickable(onClick = onClick),
+                  verticalAlignment = Alignment.CenterVertically
+              ) {
+                  Box(Modifier.width(4.dp).fillMaxHeight().background(accent))
+                  Row(
+                      Modifier.weight(1f),
+                      horizontalArrangement = Arrangement.Center,
+                      verticalAlignment = Alignment.CenterVertically
+                  ) {
+                      Canvas(Modifier.size(18.dp)) {
+                          val sw = 2.dp.toPx()
+                          val w = size.width
+                          val h = size.height
+                          when (icon) {
+                              0 -> {
+                                  drawLine(Color.White, Offset(w * .1f, h * .25f), Offset(w * .9f, h * .25f), strokeWidth = sw, cap = StrokeCap.Round)
+                                  drawLine(Color.White, Offset(w * .1f, h * .5f), Offset(w * .9f, h * .5f), strokeWidth = sw, cap = StrokeCap.Round)
+                                  drawLine(Color.White, Offset(w * .1f, h * .75f), Offset(w * .65f, h * .75f), strokeWidth = sw, cap = StrokeCap.Round)
+                              }
+                              1 -> {
+                                  drawCircle(Color.White, radius = w * 0.17f, center = Offset(w * 0.3f, h * 0.78f))
+                                  drawLine(Color.White, Offset(w * 0.45f, h * 0.75f), Offset(w * 0.45f, h * 0.15f), strokeWidth = sw, cap = StrokeCap.Round)
+                                  drawLine(Color.White, Offset(w * 0.45f, h * 0.15f), Offset(w * 0.85f, h * 0.3f), strokeWidth = sw, cap = StrokeCap.Round)
+                              }
+                              else -> {
+                                  drawCircle(Color.White, radius = w * 0.12f, center = Offset(w * 0.3f, h * 0.38f))
+                                  drawCircle(Color.White, radius = w * 0.12f, center = Offset(w * 0.68f, h * 0.38f))
+                                  drawLine(Color.White, Offset(w * 0.3f, h * 0.38f), Offset(w * 0.18f, h * 0.78f), strokeWidth = sw, cap = StrokeCap.Round)
+                                  drawLine(Color.White, Offset(w * 0.68f, h * 0.38f), Offset(w * 0.56f, h * 0.78f), strokeWidth = sw, cap = StrokeCap.Round)
+                              }
+                          }
+                      }
+                      Spacer(Modifier.width(6.dp))
+                      FText(label, color = Color.White, size = 14f, weight = FontWeight.Bold, italic = true)
+                  }
+              }
+          }
+
+          // Startknopf in Silber
+          @Composable
+          fun StartButton(label: String, onClick: () -> Unit) {
+              Box(
+                  Modifier.size(60.dp).drawBehind {
+                      drawCircle(Color(0x33E9E9EE), radius = size.minDimension * 0.7f)
+                  }
+              ) {
+                  Box(
+                      Modifier.fillMaxSize().clip(CircleShape).background(Color(0xFF0A0A0C))
+                          .border(3.dp, SILVER_RING, CircleShape).clickable(onClick = onClick),
+                      contentAlignment = Alignment.Center
+                  ) {
+                      Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                          for (t in label.trim().split(Regex("\\s+")).take(4)) {
+                              FText(t, color = Color(0xFFE9E9EE), size = 7f, weight = FontWeight.Bold, italic = true)
+                          }
+                      }
+                  }
+              }
+          }
+
+          @Composable
+          fun ClockCard(time: String, date: String, accent: Color, rs: Int) {
+              val fx = LocalFx.current
+              // Im RS2-Modus (Race) leuchtet die Uhr in der Akzentfarbe
+              val brush = if (rs == 2) {
+                  Brush.verticalGradient(listOf(accent.copy(alpha = 0.98f), accent.copy(alpha = 0.6f)))
+              } else {
+                  Brush.verticalGradient(listOf(Color(0xF2FFFFFF), Color(0x80FFFFFF)))
+              }
+              Column(
+                  Modifier.glass(15).padding(horizontal = 18.dp, vertical = 4.dp),
+                  horizontalAlignment = Alignment.CenterHorizontally
+              ) {
+                  Text(
+                      time,
+                      style = TextStyle(
+                          brush = brush,
+                          fontFamily = fontFam(fx.font),
+                          fontFeatureSettings = "tnum", fontSize = (49 * fx.fs).sp,
+                          fontWeight = if (fx.bold == false) FontWeight.Normal else FontWeight.Bold,
+                          fontStyle = if (fx.italic == false) FontStyle.Normal else FontStyle.Italic,
+                          textAlign = TextAlign.Center,
+                          shadow = Shadow(color = accent.copy(alpha = 0.55f), blurRadius = 28f)
+                      )
+                  )
+                  FText(date, color = MUTED, size = 12f)
+              }
+          }
+
+          // RS-Knopf in Silber: RS (normal), RS1 (Sport, dezenter Schein), RS2 (Race, kräftiger Schein)
+          @Composable
+          fun RsButton(rs: Int, accent: Color, prefix: String, onClick: () -> Unit) {
+              val ring = when (rs) {
+                  0 -> Modifier
+                  1 -> Modifier.border(2.dp, accent, Para)
+                  else -> Modifier.border(4.dp, accent, Para)
+              }
+              Box(
+                  Modifier.size(64.dp, 52.dp).clip(Para).background(SILVER).then(ring).clickable(onClick = onClick),
+                  contentAlignment = Alignment.Center
+              ) {
+                  FText(
+                      prefix + (if (rs == 0) "" else rs.toString()), color = Color(0xFF111111), size = 17f,
+                      weight = FontWeight.Bold, italic = true
+                  )
+              }
+          }
+
+          @Composable
+          fun Dock(
+              modifier: Modifier, ed: Editor, wide: Boolean, accent: Color, time: String, date: String, rs: Int,
+              base: Color, insets: Modifier,
+              onStart: () -> Unit, onRs: () -> Unit, onPlaylist: () -> Unit, onList: () -> Unit, onLyrics: () -> Unit
+          ) {
+              val pl = ed.get("playlist").text ?: "Playlist"
+              val ls = ed.get("list").text ?: "Titelliste"
+              val ly = ed.get("lyrics").text ?: "Liedtext"
+              val st = ed.get("start").text ?: "START ENGINE STOP"
+              val rp = ed.get("rs").text ?: "RS"
+              Box(
+                  modifier.fillMaxWidth().background(
+                      Brush.verticalGradient(0f to Color.Transparent, 0.25f to base, 1f to base)
+                  ),
+                  contentAlignment = Alignment.BottomCenter
+              ) {
+                  Column(
+                      Modifier.widthIn(max = 1100.dp).fillMaxWidth().then(insets).padding(start = 14.dp, end = 14.dp, top = 14.dp, bottom = 8.dp),
+                      verticalArrangement = Arrangement.spacedBy(8.dp)
+                  ) {
+                      if (wide) {
+                          Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                              Row(
+                                  Modifier.weight(1f),
+                                  verticalAlignment = Alignment.CenterVertically,
+                                  horizontalArrangement = Arrangement.spacedBy(10.dp)
+                              ) {
+                                  E(ed, "playlist", accent, Modifier.weight(1f)) {
+                                      PlaylistButton(accent, Modifier.fillMaxWidth(), pl, 0, onPlaylist)
+                                  }
+                                  E(ed, "list", accent, Modifier.weight(1f)) {
+                                      PlaylistButton(accent, Modifier.fillMaxWidth(), ls, 1, onList)
+                                  }
+                                  E(ed, "lyrics", accent, Modifier.weight(1f)) {
+                                      PlaylistButton(accent, Modifier.fillMaxWidth(), ly, 2, onLyrics)
+                                  }
+                              }
+                              Box(Modifier.padding(horizontal = 14.dp)) {
+                                  E(ed, "clock", accent) { ClockCard(time, date, accent, rs) }
+                              }
+                              Row(
+                                  Modifier.weight(1f),
+                                  verticalAlignment = Alignment.CenterVertically,
+                                  horizontalArrangement = Arrangement.spacedBy(12.dp, Alignment.End)
+                              ) {
+                                  E(ed, "start", accent) { StartButton(st, onStart) }
+                                  E(ed, "rs", accent) { RsButton(rs, accent, rp, onRs) }
+                              }
+                          }
+                      } else {
+                          Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                              E(ed, "playlist", accent, Modifier.weight(1f)) {
+                                  PlaylistButton(accent, Modifier.fillMaxWidth(), pl, 0, onPlaylist)
+                              }
+                              E(ed, "list", accent, Modifier.weight(1f)) {
+                                  PlaylistButton(accent, Modifier.fillMaxWidth(), ls, 1, onList)
+                              }
+                              E(ed, "lyrics", accent, Modifier.weight(1f)) {
+                                  PlaylistButton(accent, Modifier.fillMaxWidth(), ly, 2, onLyrics)
+                              }
+                          }
+                          Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                              E(ed, "start", accent) { StartButton(st, onStart) }
+                              Spacer(Modifier.weight(1f))
+                              E(ed, "clock", accent) { ClockCard(time, date, accent, rs) }
+                              Spacer(Modifier.weight(1f))
+                              Box(Modifier.width(64.dp), contentAlignment = Alignment.CenterEnd) {
+                                  E(ed, "rs", accent) { RsButton(rs, accent, rp, onRs) }
+                              }
+                          }
+                      }
+                  }
+              }
+          }
+
+          // Titelliste: zeigt (falls Spotify sie freigibt) die Warteschlange und sonst den Verlauf als Text
+          @Composable
+          fun TrackSheet(
+              accent: Color, on: Color, now: Now, history: List<String>, queue: List<Triple<Long, String, String>>,
+              maxH: Dp, onPick: (Long) -> Unit, onClose: () -> Unit
+          ) {
+              Box(
+                  Modifier.fillMaxSize().background(Color(0xAA000000)).clickable(onClick = onClose),
+                  contentAlignment = Alignment.Center
+              ) {
+                  Column(
+                      Modifier.widthIn(max = 640.dp).fillMaxWidth().padding(14.dp)
+                          .pointerInput(Unit) { detectTapGestures { } }
+                          .glass(22, accent)
+                          .background(Color(0xEE0C0C0E))
+                          .heightIn(max = maxH)
+                          .verticalScroll(rememberScrollState())
+                          .padding(16.dp),
+                      verticalArrangement = Arrangement.spacedBy(6.dp)
+                  ) {
+                      Row(verticalAlignment = Alignment.CenterVertically) {
+                          Text(
+                              "Titelliste", color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.Bold,
+                              fontStyle = FontStyle.Italic, modifier = Modifier.weight(1f)
+                          )
+                          Chip("Schließen", true, accent, on, onClose)
+                      }
+                      Text("Läuft gerade", color = MUTED, fontSize = 12.sp)
+                      Text(
+                          if (now.title.isNotEmpty()) now.title + (if (now.artist.isNotEmpty()) " — " + now.artist else "") else "Nichts läuft",
+                          color = accent, fontSize = 16.sp, fontWeight = FontWeight.Bold
+                      )
+                      Text("Als Nächstes", color = MUTED, fontSize = 12.sp, modifier = Modifier.padding(top = 6.dp))
+                      if (queue.isNotEmpty()) {
+                          for (q in queue.take(60)) {
+                              Column(
+                                  Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp))
+                                      .clickable { onPick(q.first) }
+                                      .padding(horizontal = 8.dp, vertical = 6.dp)
+                              ) {
+                                  Text(q.second, color = Color.White, fontSize = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                  if (q.third.isNotEmpty()) {
+                                      Text(q.third, color = MUTED, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                  }
+                              }
+                          }
+                      } else {
+                          Text(
+                              "Spotify gibt die Warteschlange nicht an andere Apps weiter. Darunter siehst du, was zuletzt lief.",
+                              color = MUTED, fontSize = 13.sp
+                          )
+                      }
+                      Text("Zuletzt gespielt", color = MUTED, fontSize = 12.sp, modifier = Modifier.padding(top = 6.dp))
+                      if (history.isEmpty()) Text("Noch nichts", color = MUTED, fontSize = 13.sp)
+                      for (h in history) {
+                          Text(h, color = Color.White, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                      }
+                  }
+              }
+          }
+
+          // Liedtext-Fläche: erscheint links (Querformat) oder oben (Hochformat), die Steuerung bleibt daneben bedienbar
+          @Composable
+          fun LyricsPane(
+              accent: Color, on: Color, now: Now, state: Int, text: String, size: Float,
+              onSize: (Float) -> Unit, onBrowser: () -> Unit, onClose: () -> Unit, modifier: Modifier
+          ) {
+              val sc = rememberScrollState()
+              LaunchedEffect(text) { sc.scrollTo(0) }
+              Column(
+                  modifier.glass(22, accent).background(Color(0xEE0C0C0E)).padding(14.dp),
+                  verticalArrangement = Arrangement.spacedBy(8.dp)
+              ) {
+                  Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                      Text(
+                          "Liedtext", color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.Bold,
+                          fontStyle = FontStyle.Italic, modifier = Modifier.weight(1f)
+                      )
+                      Chip("A−", false, accent, on) { onSize((size - 2f).coerceAtLeast(12f)) }
+                      Chip("A+", false, accent, on) { onSize((size + 2f).coerceAtMost(40f)) }
+                      Chip("×", true, accent, on, onClose)
+                  }
+                  Text(
+                      if (now.title.isNotEmpty()) now.title + (if (now.artist.isNotEmpty()) " — " + now.artist else "") else "Kein Titel",
+                      color = accent, fontSize = 15.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis
+                  )
+                  Column(
+                      Modifier.weight(1f).fillMaxWidth()
+                          .drawWithContent {
+                              drawContent()
+                              val mx = sc.maxValue
+                              if (mx > 0 && mx != Int.MAX_VALUE) {
+                                  val vh = size.height
+                                  val th = (vh * vh / (vh + mx)).coerceAtLeast(28.dp.toPx())
+                                  val ty = (vh - th) * sc.value / mx
+                                  val x = size.width - 6.dp.toPx()
+                                  drawRoundRect(Color(0x26FFFFFF), Offset(x, 0f), Size(4.dp.toPx(), vh), CornerRadius(2.dp.toPx()))
+                                  drawRoundRect(Color.White, Offset(x, ty), Size(4.dp.toPx(), th), CornerRadius(2.dp.toPx()))
+                              }
+                          }
+                          .verticalScroll(sc)
+                          .padding(end = 12.dp)
+                  ) {
+                      when (state) {
+                          1 -> Text("Lade Liedtext …", color = MUTED, fontSize = 14.sp)
+                          2 -> Text(text, color = Color.White, fontSize = size.sp, lineHeight = (size * 1.45f).sp)
+                          3 -> Text("Kein Liedtext gefunden.", color = MUTED, fontSize = 14.sp)
+                          5 -> Text("Instrumental, es gibt keinen Text.", color = MUTED, fontSize = 14.sp)
+                          4 -> Text(
+                              "Offline: Dieser Liedtext wurde noch nicht gespeichert. Lieder, die du einmal mit Internet gehört hast, werden automatisch gespeichert und gehen danach ohne Netz.",
+                              color = MUTED, fontSize = 14.sp
+                          )
+                          else -> Text("Starte einen Titel in Spotify.", color = MUTED, fontSize = 14.sp)
+                      }
+                  }
+                  Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                      Chip("Im Browser suchen", false, accent, on, onBrowser)
+                      Text("Quelle: lrclib.net", color = MUTED, fontSize = 11.sp)
+                  }
+              }
+          }
+
+          // Sehr dunkler Hintergrund mit Leuchtflächen und Wabengitter wie in der Webversion
+          @Composable
+          fun Backdrop(accent: Color, boost: Float, base: Color, hexA: Float, glow: Float) {
+              Box(
+                  Modifier.fillMaxSize().background(base).drawWithCache {
+                      val r = 16.dp.toPx()
+                      val dx = r * 1.5f
+                      val dy = (sqrt(3.0) * r).toFloat()
+                      val path = Path()
+                      var col = 0
+                      var x = 0f
+                      while (x < size.width + r) {
+                          var y = if (col % 2 == 0) 0f else dy / 2f
+                          while (y < size.height + dy) {
+                              for (k in 0..5) {
+                                  val a = (Math.PI / 3.0 * k).toFloat()
+                                  val px = x + r * cos(a)
+                                  val py = y + r * sin(a)
+                                  if (k == 0) path.moveTo(px, py) else path.lineTo(px, py)
+                              }
+                              path.close()
+                              y += dy
+                          }
+                          x += dx
+                          col++
+                      }
+                      onDrawBehind {
+                          val big = size.maxDimension * 0.75f
+                          val c1 = Offset(size.width * 0.05f, size.height * 0.05f)
+                          val first = if (boost > 1f) accent.copy(alpha = (0.16f * glow).coerceAtMost(0.6f)) else Color(0xFF8A8A92).copy(alpha = (0.18f * glow).coerceAtMost(0.8f))
+                          drawCircle(
+                              brush = Brush.radialGradient(listOf(first, Color.Transparent), center = c1, radius = big),
+                              radius = big, center = c1
+                          )
+                          val c2 = Offset(size.width * 0.95f, size.height * 0.95f)
+                          drawCircle(
+                              brush = Brush.radialGradient(
+                                  listOf(accent.copy(alpha = (0.16f * boost * glow).coerceAtMost(0.6f)), Color.Transparent),
+                                  center = c2, radius = big
+                              ),
+                              radius = big, center = c2
+                          )
+                          drawPath(path, Color.White.copy(alpha = (0.07f * hexA).coerceIn(0f, 0.6f)), style = Stroke(width = 1f))
+                      }
+                  }
+              )
+          }
+
+          // Segmentierte rote Lichtleiste oben, fährt beim Start einmal ein
+          @Composable
+          fun LedStrip(accent: Color, modifier: Modifier, thick: Dp) {
+              val prog = remember { Animatable(0f) }
+              LaunchedEffect(Unit) { prog.animateTo(1f, tween(1000)) }
+              Canvas(modifier.fillMaxWidth().height(thick)) {
+                  val seg = 16.dp.toPx()
+                  val gap = 4.dp.toPx()
+                  val limit = size.width * prog.value
+                  var x = 0f
+                  while (x < limit) {
+                      drawRect(accent, Offset(x, 0f), Size(minOf(seg, limit - x), size.height))
+                      x += seg + gap
+                  }
+              }
+          }
+
+          @Composable
+          fun Key(w: Int, h: Int, bg: Color, kind: Int, tint: Color, alpha: Float = 1f, onClick: () -> Unit) {
+              // kind: 0 = Play, 1 = Pause, 2 = Zurück, 3 = Weiter, 4 = Zufall, 5 = Wiederholen
+              Box(
+                  Modifier.size(w.dp, h.dp).alpha(alpha).clip(Para).background(bg).clickable(onClick = onClick),
+                  contentAlignment = Alignment.Center
+              ) {
+                  Canvas(Modifier.size((h * 0.5f).dp)) {
+                      val cw = this.size.width
+                      val ch = this.size.height
+                      when (kind) {
+                          0 -> drawPath(Path().apply { moveTo(cw * .2f, ch * .08f); lineTo(cw * .92f, ch * .5f); lineTo(cw * .2f, ch * .92f); close() }, tint)
+                          1 -> {
+                              drawRect(tint, Offset(cw * .18f, ch * .1f), Size(cw * .22f, ch * .8f))
+                              drawRect(tint, Offset(cw * .6f, ch * .1f), Size(cw * .22f, ch * .8f))
+                          }
+                          2 -> {
+                              drawRect(tint, Offset(cw * .08f, ch * .12f), Size(cw * .16f, ch * .76f))
+                              drawPath(Path().apply { moveTo(cw * .94f, ch * .12f); lineTo(cw * .3f, ch * .5f); lineTo(cw * .94f, ch * .88f); close() }, tint)
+                          }
+                          3 -> {
+                              drawRect(tint, Offset(cw * .76f, ch * .12f), Size(cw * .16f, ch * .76f))
+                              drawPath(Path().apply { moveTo(cw * .06f, ch * .12f); lineTo(cw * .7f, ch * .5f); lineTo(cw * .06f, ch * .88f); close() }, tint)
+                          }
+                          4 -> {
+                              val sw = ch * 0.09f
+                              drawLine(tint, Offset(cw * .06f, ch * .78f), Offset(cw * .8f, ch * .22f), strokeWidth = sw, cap = StrokeCap.Round)
+                              drawLine(tint, Offset(cw * .06f, ch * .22f), Offset(cw * .8f, ch * .78f), strokeWidth = sw, cap = StrokeCap.Round)
+                              drawPath(Path().apply { moveTo(cw * .98f, ch * .22f); lineTo(cw * .74f, ch * .04f); lineTo(cw * .74f, ch * .4f); close() }, tint)
+                              drawPath(Path().apply { moveTo(cw * .98f, ch * .78f); lineTo(cw * .74f, ch * .6f); lineTo(cw * .74f, ch * .96f); close() }, tint)
+                          }
+                          else -> {
+                              drawRoundRect(tint, Offset(cw * .06f, ch * .25f), Size(cw * .8f, ch * .55f), CornerRadius(ch * .18f), style = Stroke(width = ch * 0.09f))
+                              drawPath(Path().apply { moveTo(cw * .98f, ch * .25f); lineTo(cw * .74f, ch * .05f); lineTo(cw * .74f, ch * .45f); close() }, tint)
+                          }
+                      }
+                  }
+              }
+          }
+
+          @Composable
+          fun Cover(now: Now, accent: Color, p: Float, box: Dp, label: String) {
+              Box(
+                  Modifier.size(box).clip(RoundedCornerShape(18.dp))
+                      .background(Brush.linearGradient(listOf(Color(0xFF4A4A50), Color(0xFF141417)))),
+                  contentAlignment = Alignment.Center
+              ) {
+                  now.art?.let {
+                      Image(bitmap = it.asImageBitmap(), contentDescription = null, modifier = Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+                  }
+                  Box(Modifier.fillMaxSize().background(Color(0xB8000000)))
+                  Canvas(Modifier.fillMaxSize().padding(box * 0.1f)) {
+                      val st = Stroke(width = (box * 0.06f).toPx(), cap = StrokeCap.Round)
+                      drawArc(Color(0x29FFFFFF), 135f, 270f, false, style = st)
+                      drawArc(accent, 135f, 270f * p, false, style = st)
+                  }
+                  FText(label, color = Color.White, size = box.value * 0.15f, weight = FontWeight.Bold, italic = true)
+              }
+          }
+
+          @Composable
+          fun Seg(p: Float, accent: Color, modifier: Modifier = Modifier, onSeek: (Float) -> Unit) {
+              val cb by rememberUpdatedState(onSeek)
+              Canvas(
+                  modifier.height(28.dp)
+                      .pointerInput(Unit) { detectTapGestures { o -> cb(o.x / size.width) } }
+              ) {
+                  val n = 36
+                  val gap = 3.dp.toPx()
+                  val w = (size.width - gap * (n - 1)) / n
+                  for (i in 0 until n) {
+                      drawRect(
+                          if (i < p * n) accent else Color(0x2EFFFFFF),
+                          Offset(i * (w + gap), size.height / 2 - 4.dp.toPx()),
+                          Size(w, 8.dp.toPx())
+                      )
+                  }
+              }
+          }
+          EOF
+      - name: APK bauen
+        run: |
+          for i in 1 2 3; do
+            echo "Versuch $i"
+            if gradle assembleDebug --no-daemon --console=plain > build.log 2>&1; then
+              echo "Build ok"
+              exit 0
+            fi
+            echo "Versuch $i fehlgeschlagen"
+            sleep 20
+          done
+          exit 1
+      - name: Fehler anzeigen
+        if: failure()
+        run: |
+          {
+            echo "## Fehler beim Bauen (Auszug)"
+            echo '```'
+            grep -n -A 14 -m 3 "What went wrong" build.log || true
+            grep -n -m 20 -E "^e: |error:|Could not " build.log || true
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Fehlerprotokoll sichern
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: build.log
+      - name: APK bereitstellen
+        uses: actions/upload-artifact@v4
+        with:
+          name: RS7-APK
+          path: app/build/outputs/apk/debug/app-debug.apk
